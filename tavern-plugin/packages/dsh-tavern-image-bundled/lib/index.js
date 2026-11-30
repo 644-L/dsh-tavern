@@ -6354,8 +6354,19 @@ function createRuntime(ctx, overrides, logger, deps) {
             } catch (error) { llmError = '模型抽取失败：' + String(error?.message ?? error).slice(0, 160) }
           }
 
-          // 选定的卡用规则和模型都没抽到人时，按卡世界书的条目名再认一遍
-          if (!applyList && explicitCard && !found.length && chosen?.raw) found = charactersFromCardBook(chosen.raw)
+          // 选定的卡：世界书条目名提取的角色一并合并，保证百科/同人体裁的角色不会漏掉
+          if (!applyList && explicitCard && chosen?.raw) {
+            const cardChars = charactersFromCardBook(chosen.raw)
+            if (cardChars.length) {
+              const knownNames = new Set(found.map(item => String(item?.name ?? '').trim()))
+              for (const c of cardChars) {
+                if (!knownNames.has(c.name)) {
+                  found.push(c)
+                  knownNames.add(c.name)
+                }
+              }
+            }
+          }
           // 从选定的卡导入的新人物绑定到这张卡，只在这张卡里生效，不串到别的卡
           if (explicitCard) found = found.map(person => Object.assign({}, person, { cards: (person.cards || []).length ? person.cards : ['cards/' + chosen.file] }))
           const existing = Array.isArray(definitions?.characters) ? definitions.characters : []

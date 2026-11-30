@@ -149,9 +149,20 @@ export function charactersFromCardBook(card) {
   const entries = card?.characterBook?.entries ?? card?.character_book?.entries ?? card?.data?.character_book?.entries ?? []
   if (!Array.isArray(entries)) return []
   const out = []
+  const VISUAL_RE = /外貌|外表|长相|容貌|发色|头发|发型|短发|长发|卷发|单马尾|双马尾|[红黑白金银紫蓝绿粉青褐橙灰赤]发|眼睛|瞳|身高|体型|穿着|身穿|穿|服装|服饰|装束|衣着|戴|戴着|裙|衣|服|appearance|hair|wearing/i
+  const NON_CHAR_SUFFIX = /(之药|之海|之境|之泽|之湖|之洞|之林|之山|之丘|之冢|之谷|之桥|之屋|之剑|之船|之道|之神|之物|神社|亭|寺|馆|城|殿|店|街|河|路|庵|山|湖|海|界|泉|洞|房|草|药|剑|玉|石|炉|镜|棒|柱|槌|塔|枡|札|币|车|网)$/
+  const GENERIC_NAMES = /^(妖族|仙界|魔道|凡人|人物|角色|其他|杂项|总览|目录|关键人物|人类|妖怪|妖精|亡灵|神明|神灵|恶魔|死神|天人|仙人|鬼|河童|天狗|式神|人鱼|僵尸|人造人|半妖)$/
+
   for (const entry of entries) {
     const keys = Array.isArray(entry?.keys) ? entry.keys : []
-    const rawName = String(entry?.comment ?? entry?.name ?? keys[0] ?? '').trim()
+    const candidateKeys = keys.filter(k => typeof k === 'string' && k.trim().length >= 1 && !/^[a-zA-Z\s0-9_.-]+$/.test(k.trim()))
+    let bestName = (entry?.comment && entry.comment.trim()) || (entry?.name && entry.name.trim()) || ''
+    if (!bestName && candidateKeys.length) {
+      const first = candidateKeys[0]
+      const full = candidateKeys.find(k => k.includes(first) && k.length > first.length)
+      bestName = full || first
+    }
+    const rawName = String(bestName || keys[0] || '').trim()
     const text = String(entry?.content ?? '').trim()
     if (!rawName || !text) continue
     // 方括号/中文方括号开头的是分类条目：[机制] / [地区] / [initvar] / [mvu_update] / 【角色】
@@ -162,29 +173,33 @@ export function charactersFromCardBook(card) {
     const colonAt = Math.max(rawName.lastIndexOf('：'), rawName.lastIndexOf(':'))
     const name = (colonAt >= 0 ? rawName.slice(colonAt + 1) : rawName).trim()
     if (!name) continue
-    if (!/外貌|外表|长相|容貌|发色|头发|身高|体型|穿着|服装|appearance|hair|wearing/i.test(text)) continue
+    if (!VISUAL_RE.test(text)) continue
     // 排除「不是角色」的世界书条目：它们正文里常顺带提到外貌/穿着，会被上面那条误判成角色。
     // 实测：卡里名为「世界观与初始设定」这类条目会被当成角色抓进来，污染生成原型。
     if (/世界观|设定|规则|系统|背景|时间线|地图|事件|列表|目录|说明|玩法|属性|面板|界面|教程|指南|须知|声明|免责|前言|序章|大纲|摘要|索引|附录|统计|数值|公式|算法|提示词|正则|脚本|变量|宏|状态栏|开场白|问候|任务|剧情|结局|选项|指令|格式|示例|模板|术语|称呼|关系|势力|组织|地点|道具|货币|等级|技能|天赋|血脉|境界|功法|修炼|职业|种族|阵营|好感|数值表/i.test(name)) continue
+    if (NON_CHAR_SUFFIX.test(name)) continue
+    if (GENERIC_NAMES.test(name)) continue
     if (name.length > 12) continue
-    // 剥完前缀只剩分类词的也跳过
-    if (/^(妖族|仙界|魔道|凡人|人物|角色|其他|杂项|总览|目录|关键人物)$/.test(name)) continue
     const look = clip(text.replace(/\s+/g, ' '), 200)
+    const clauses = text.replace(/\s+/g, ' ').split(/[。；;！!？?]/).flatMap(s => s.split(/[，,]/)).map(p => p.trim()).filter(Boolean)
+    const visual = clauses.filter(p => VISUAL_RE.test(p)).join('，').slice(0, 200) || look
+    const allMatches = Array.from(new Set([name, ...keys])).filter(Boolean).join(', ')
+
     out.push({
       id: nameId('card', name),
       enabled: true,
       name,
-      match: keys.length ? keys.join(', ') : name,
+      match: allMatches || name,
       continuity: '',
-      note: '',
+      note: look.slice(0, 160),
       inject: {},
       cards: [],
       outfitRefs: [],
       traits: {
         feature: look,
-        face: '',
+        face: visual,
         faceBack: '',
-        bodySFW: '',
+        bodySFW: visual.slice(0, 160),
         bodySFWBack: '',
         lowerSFW: '',
         lowerSFWBack: '',
