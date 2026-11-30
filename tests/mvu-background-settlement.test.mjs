@@ -95,3 +95,11 @@ test('数字与文本互换同样退回重提：漏了引号的 1999 不会悄�
   assert.match(ticket.error,/\/stat_data\/票号\/- 的列表元素 当前是文本，提交的是数字/)
   assert.equal(ticket.dispatched[0].value,'7')
 })
+
+test('normalizeMvuToolSubmission unwraps double-encoded numeric delta when repairEncoding is enabled', async () => {
+  const { normalizeMvuToolSubmission } = await import('../tavern-plugin/lib/domain/mvu-background-settlement.js')
+  const repaired = normalizeMvuToolSubmission({
+    operations: [{ op: 'delta', path: '/stat_data/金币', valueJson: '"-5"' }]
+  }, true)
+  assert.equal(repaired.operations[0].value, -5)
+})

@@ -379,7 +379,25 @@ export function extractMvuStoryText(value, { allowEmpty = false } = {}) {
   return text
 }
 
-function normalizeOperation(raw, index) {
+// Fresh AI tool calls occasionally double-encode valueJson. Unwrap one extra layer
+// only where the operation and the existing variable identify the intended type.
+function recoverQuotedMvuValue(value, kind, itemKind) {
+  if (typeof value !== 'string') return value
+  const text = value.trim()
+  if (kind === '数字' && /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(text)) {
+    const number = Number(text)
+    return Number.isFinite(number) ? number : value
+  }
+  if (kind !== '列表' || !text.startsWith('[')) return value
+  let list
+  try { list = JSON.parse(text) } catch { return value }
+  if (!Array.isArray(list)) return value
+  const scalarKinds = ['文本', '数字', '布尔值']
+  return list.every(item => scalarKinds.includes(itemKind) && valueKind(item) === itemKind &&
+    (typeof item !== 'number' || Number.isFinite(item))) ? list : value
+}
+
+function normalizeOperation(raw, index, repairEncoding) {
   const operation = object(raw)
   const op = str(operation.op).trim().toLowerCase()
   const label = '变量操作 #' + (index + 1)
@@ -420,20 +438,21 @@ function normalizeOperation(raw, index) {
     if (!Object.hasOwn(operation, 'value')) throw new Error(label + ' 缺少 valueJson（旧格式 value）')
     value = operation.value
   }
+  if (repairEncoding && op === 'delta' && Object.hasOwn(operation, 'valueJson')) value = recoverQuotedMvuValue(value, '数字')
   if (op === 'delta' && (typeof value !== 'number' || !Number.isFinite(value))) {
-    throw new Error(label + ' 的 delta value 必须是有限数字')
+    throw new Error(label + '（' + normalized.path + '）的 delta value 必须是有限数字')
   }
   normalized.value = clone(value)
   return normalized
 }
 
 /** Validate and normalize the single tool submission before any runtime effect. */
-export function normalizeMvuToolSubmission(value) {
+export function normalizeMvuToolSubmission(value, repairEncoding = false) {
   const input = object(value)
   if (!Array.isArray(input.operations)) throw new Error('mvu_submit_update 缺少 operations 数组')
   // Older callers may still include `analysis`; it is intentionally ignored.
   return {
-    operations: input.operations.map(normalizeOperation)
+    operations: input.operations.map((operation, index) => normalizeOperation(operation, index, repairEncoding))
   }
 }
 
@@ -467,7 +486,7 @@ const SCHEMA_KINDS = { string: '文本', number: '数字', boolean: '布尔值' 
 // number, and MVU turns text sent to a number field into Number(text) (NaN for 12%).
 // Let the agent fix it and retry. The stored value is the type (MVU regenerates its
 // schema from the values); the schema only speaks where no value is stored yet.
-function assertMvuValueKinds(operations, variables) {
+function assertMvuValueKinds(operations, variables, rawToolOperations, limits) {
   const root = object(variables)
   const elementKind = list => {
     const kinds = [...new Set(list.map(valueKind))]
@@ -489,6 +508,16 @@ function assertMvuValueKinds(operations, variables) {
     }
     return SCHEMA_KINDS[node.type] || null
   }
+  // A new key in a dynamic map may have no concrete schema property yet.
+  // The same min/max rules used by the final audit prove its numeric type.
+  function limitedNumericKind(keys) {
+    const path = keys[0] === 'stat_data' ? keys.slice(1) : keys
+    return (limits || []).some(limit =>
+      (Number.isFinite(limit.min) || Number.isFinite(limit.max)) &&
+      limit.segments.length === path.length &&
+      limit.segments.every((part, index) => part === path[index] || (part === '*' && !path[index].startsWith('$')))
+    ) ? '数字' : null
+  }
   const hint = (before, value) => before === '文本' && typeof value === 'number' ? '文本值要带 JSON 双引号，valueJson 写 ' + JSON.stringify(String(value))
     : before === '数字' && typeof value === 'string' ? '数字不带引号也不带单位，valueJson 写数字本身，例如 12；正文没有给出数字就不改这一项'
     : '请按原类型提交（列表用 JSON 数组，元素与已有元素同形）'
@@ -501,7 +530,13 @@ function assertMvuValueKinds(operations, variables) {
     const keys = operation.path.split('/').slice(1).map(key => key.replace(/~1/g, '/').replace(/~0/g, '~'))
     const self = lookup(keys)
     if (operation.op === 'replace' && self.found && self.target !== null) {
-      check(index, operation.path, valueKind(self.target), operation.value, false)
+      const kind = valueKind(self.target)
+      if (Object.hasOwn(object(rawToolOperations?.[index]), 'valueJson')) {
+        const itemKind = Array.isArray(self.target)
+          ? (self.target.length ? elementKind(self.target) : schemaKind([...keys, '0'])) : null
+        operation.value = recoverQuotedMvuValue(operation.value, kind, itemKind)
+      }
+      check(index, operation.path, kind, operation.value, false)
       // Elements of a list keep the shape of the existing ones (MVU infers the element schema).
       if (Array.isArray(self.target) && Array.isArray(operation.value) && self.target.length) {
         const kind = elementKind(self.target)
@@ -515,7 +550,13 @@ function assertMvuValueKinds(operations, variables) {
       check(index, operation.path, parent.target.length ? elementKind(parent.target) : schemaKind(keys), operation.value, true)
       continue
     }
-    if (!self.found || self.target === null) check(index, operation.path, schemaKind(keys), operation.value, false)
+    if (!self.found || self.target === null) {
+      const kind = schemaKind(keys) ?? (!self.found && parent.found ? limitedNumericKind(keys) : null)
+      if (!self.found && kind === '数字' && Object.hasOwn(object(rawToolOperations?.[index]), 'valueJson')) {
+        operation.value = recoverQuotedMvuValue(operation.value, kind)
+      }
+      check(index, operation.path, kind, operation.value, false)
+    }
   }
 }
 
@@ -838,8 +879,8 @@ export function createMvuSettlementModule(options = {}) {
       await record('start', { variables: variableDiagnosticSummary(input.currentVariables) })
       let submission
       try {
-        submission = resolveMvuSubmissionMacros(normalizeMvuToolSubmission(call.arguments), input)
-        assertMvuValueKinds(submission.operations, input.currentVariables)
+        submission = resolveMvuSubmissionMacros(normalizeMvuToolSubmission(call.arguments, true), input)
+        assertMvuValueKinds(submission.operations, input.currentVariables, call.arguments.operations, frame.authoritativeState.variableLimits)
         if (feedback && !feedback.segmented && submission.operations.length === 0) throw new Error('上一批更新未通过校验，请修正完整 operations，不能用空数组跳过失败')
       } catch (error) {
         await record('submission-rejected', { error: error.message, argumentKeys: Object.keys(object(call?.arguments)), operations: object(call?.arguments).operations })
