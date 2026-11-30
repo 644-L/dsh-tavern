@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { cardOpeningChoices, cardOpeningSwipes } from './card-openings.js'
 import { nativeOpeningMessageId } from './native-opening.js'
-import { sessionEvents } from './session-events.js'
+import { sessionEvents, surfaceReplacementRange } from './session-events.js'
 import { replaceSessionSurface } from './session-surface-mutations.js'
 import { isNewTurnInput } from './session-turn-input.js'
 import { isDisplayOnlyGreeting, projectOpeningGreeting } from './opening-greeting.js'
@@ -62,13 +62,32 @@ function textOf(message) {
 export function findSessionOpening(session, chat) {
   const nodes = new Set(session.surface?.nodes)
   const id = nativeOpeningMessageId(chat.id)
-  const events = sessionEvents(session).filter(event => nodes.has(event.seq) && event.type === 'assistant/message')
-  return events.find(event => event.data.message.id === id) || events.find(event => {
+  const events = sessionEvents(session).filter(event => event.type === 'assistant/message')
+  const active = events.filter(event => nodes.has(event.seq))
+  const direct = active.find(event => event.data.message.id === id) || active.find(event => {
     const message = event.data.message
     if (chat.nativeOpeningSwitch) return message.id === chat.nativeOpeningSwitch.messageId
     return event.data.turn === 1 && event.data.step === 1 &&
       /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(message.id) && textOf(message) === (chat.openingText ?? chat.messages?.[0]?.text)
   })
+  if (direct) return direct
+
+  // Template synchronization gives the same greeting a fresh edit ID.
+  // Follow only single-message replacements of a verified opening.
+  const openingSeqs = new Set()
+  for (const event of events) {
+    const { message } = event.data
+    if (message.id === id || message.id === chat.nativeOpeningSwitch?.messageId) {
+      openingSeqs.add(event.seq)
+      continue
+    }
+    if (!message.id?.startsWith('tavern-template-edit:') ||
+        message.source?.provider !== 'dsh-tavern' || message.source?.model !== 'character-card' ||
+        event.surfaceOp?.op !== 'replace') continue
+    const { start, end } = surfaceReplacementRange(event.surfaceOp)
+    if (start === end && openingSeqs.has(start)) openingSeqs.add(event.seq)
+  }
+  return active.find(event => openingSeqs.has(event.seq))
 }
 
 export function replaceSessionOpening(session, chat) {
@@ -229,14 +248,26 @@ export function createSessionOpeningChanges({ chats, cards, snapshots, native, s
       const nativeGreeting = findSessionOpening(target.session, current)
       if (!nativeGreeting) throw new Error('找不到本局开场白的原生消息')
       const previousRow = current.messages[0]
+      const choices = cardOpeningChoices(card)
       const greeting = projectOpeningGreeting({
-        card, choices: cardOpeningChoices(card), openingId: selected.id, extensions,
+        card, choices, openingId: selected.id, extensions,
         macroState: { userName: current.macroState.userName, local: {}, global: {} },
         preset: current.runtimePresetSnapshot, presetOverrides: current.regexOverrides?.preset,
         usesMvu: current.mvu?.enabled, previousRow, selectionRevision: lifecycle + 1
       })
       if (current.mvu?.enabled) {
-        current.mvu = { ...current.mvu, diagnostics: [], openingInitialization: { version: 2, status: 'pending' } }
+        const initialization = current.mvu.openingInitialization
+        // Official MVU builds a separate snapshot for every opening. Keep those
+        // snapshots when the card's openings still match the initialized list.
+        const initialized = current.mvu.owner === 'official' && initialization?.status === 'complete'
+          && initialization.source !== 'chat-import' && previousRow?.swipes?.length === choices.length
+          && previousRow?.variables?.length === choices.length && choices.every(({ text }, index) => {
+            const snapshot = previousRow.variables[index]
+            return text === previousRow.swipes[index] && snapshot?.stat_data !== undefined && snapshot.schema !== undefined
+          })
+        if (initialized && greeting.row) greeting.row.variables = previousRow.variables
+        current.mvu = { ...current.mvu, diagnostics: [],
+          openingInitialization: initialized ? initialization : { version: 2, status: 'pending' } }
       }
       const leavingChooser = isDisplayOnlyGreeting(previousRow, current.openingText)
       current.messages = [greeting.row]
